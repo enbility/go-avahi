@@ -30,6 +30,7 @@ type EntryGroup struct {
 	conn               *dbus.Conn
 	object             dbus.BusObject
 	StateChangeChannel chan EntryGroupState
+	closer             channelCloser
 }
 
 // EntryGroupNew creates a new entry group
@@ -38,6 +39,7 @@ func EntryGroupNew(conn *dbus.Conn, path dbus.ObjectPath) (EntryGroupInterface, 
 	c.conn = conn
 	c.object = c.conn.Object("org.freedesktop.Avahi", path)
 	c.StateChangeChannel = make(chan EntryGroupState, 10)
+	c.closer = newChannelCloser()
 
 	return c, nil
 }
@@ -112,7 +114,9 @@ func (c *EntryGroup) AddRecord(iface, protocol int32, flags uint32, name string,
 }
 
 func (c *EntryGroup) Free() {
-	c.object.Call(c.interfaceForMember("Free"), 0)
+	c.closer.free(func() {
+		close(c.StateChangeChannel)
+	}, c.object, c.interfaceForMember("Free"))
 }
 
 func (c *EntryGroup) GetObjectPath() dbus.ObjectPath {
@@ -127,7 +131,7 @@ func (c *EntryGroup) DispatchSignal(signal *dbus.Signal) error {
 			return err
 		}
 
-		c.StateChangeChannel <- state
+		sendSignal(&c.closer, c.StateChangeChannel, state)
 	}
 
 	return nil

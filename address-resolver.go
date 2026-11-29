@@ -10,7 +10,7 @@ import (
 type AddressResolver struct {
 	object       dbus.BusObject
 	foundChannel chan Address
-	closeCh      chan struct{}
+	closer       channelCloser
 }
 
 // AddressResolverNew creates a new AddressResolver
@@ -19,7 +19,7 @@ func AddressResolverNew(conn *dbus.Conn, path dbus.ObjectPath) (AddressResolverI
 
 	c.object = conn.Object("org.freedesktop.Avahi", path)
 	c.foundChannel = make(chan Address)
-	c.closeCh = make(chan struct{})
+	c.closer = newChannelCloser()
 
 	return c, nil
 }
@@ -35,10 +35,9 @@ func (c *AddressResolver) interfaceForMember(method string) string {
 }
 
 func (c *AddressResolver) Free() {
-	if c.closeCh != nil {
-		close(c.closeCh)
-	}
-	c.object.Call(c.interfaceForMember("Free"), 0)
+	c.closer.free(func() {
+		close(c.foundChannel)
+	}, c.object, c.interfaceForMember("Free"))
 }
 
 func (c *AddressResolver) GetObjectPath() dbus.ObjectPath {
@@ -55,12 +54,7 @@ func (c *AddressResolver) DispatchSignal(signal *dbus.Signal) error {
 			return err
 		}
 
-		select {
-		case c.foundChannel <- address:
-		case <-c.closeCh:
-			close(c.foundChannel)
-			c.closeCh = nil
-		}
+		sendSignal(&c.closer, c.foundChannel, address)
 	}
 
 	return nil
