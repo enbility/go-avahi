@@ -53,6 +53,9 @@ func (c *Server) Setup(eventCB EventCB) error {
 		return err
 	}
 
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
 	c.signalChannel = make(chan *dbus.Signal, 10)
 	c.quitChannel = make(chan struct{})
 	c.signalEmitters = make(map[dbus.ObjectPath]SignalEmitter)
@@ -66,6 +69,9 @@ func (c *Server) Setup(eventCB EventCB) error {
 //
 // returns an error if the dbus connection failed
 func (c *Server) Start() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
 	c.object = c.conn.Object("org.freedesktop.Avahi", dbus.ObjectPath("/"))
 	// Get signals for DBus Disconnects
 	c.conn.Signal(c.signalChannel)
@@ -76,25 +82,29 @@ func (c *Server) Start() {
 	// Get signals for Avahi updates
 	c.conn.BusObject().Call("org.freedesktop.DBus.AddMatch", 0, "type='signal',interface='org.freedesktop.Avahi'")
 
-	go c.handleSignals()
+	go c.handleSignals(c.signalChannel, c.quitChannel)
 }
 
-func (c *Server) handleSignals() {
-	shutdownFunc := func() {
-		c.shutdown()
-	}
+func (c *Server) handleSignals(signals <-chan *dbus.Signal, quit <-chan struct{}) {
+	defer func() {
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+
+		// An old dispatch loop must not shut down a reconnected server.
+		if c.quitChannel == quit {
+			c.shutdownLocked()
+		}
+	}()
 
 	for {
 		select {
-		case signal, ok := <-c.signalChannel:
+		case signal, ok := <-signals:
 			if !ok {
-				continue
+				return
 			}
 
 			switch signal.Name {
 			case "org.freedesktop.DBus.Local.Disconnected":
-				// DBus disconneted
-				defer shutdownFunc()
 				return
 
 			case "org.freedesktop.DBus.NameOwnerChanged":
@@ -113,44 +123,39 @@ func (c *Server) handleSignals() {
 				}
 
 				if old != nil && *old != "" {
-					// Avahi Daemon disconneted
-					defer shutdownFunc()
 					return
 				}
 
 			default:
-				// Snapshot matching emitters under the mutex, then dispatch
-				// WITHOUT holding it. DispatchSignal does a channel send that
-				// can block; holding c.mutex during that send creates a
-				// deadlock cycle with any concurrent caller that holds a.mux
-				// and needs c.mutex (e.g. ServiceBrowserFree, EntryGroupNew).
 				c.mutex.Lock()
-				var toDispatch []SignalEmitter
-				for path, obj := range c.signalEmitters {
-					if path == signal.Path {
-						toDispatch = append(toDispatch, obj)
-					}
-				}
+				emitter := c.signalEmitters[signal.Path]
+				active := c.quitChannel == quit
 				c.mutex.Unlock()
+				if !active {
+					return
+				}
 
-				for _, obj := range toDispatch {
-					_ = obj.DispatchSignal(signal)
+				// Free must be able to cancel an emitter's blocked send.
+				if emitter != nil {
+					_ = emitter.DispatchSignal(signal)
 				}
 			}
 
-		case <-c.quitChannel:
+		case <-quit:
 			return
 		}
 	}
 }
 
-func (c *Server) shutdown() {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
+func (c *Server) shutdownLocked() {
 	for path, obj := range c.signalEmitters {
 		obj.Free()
 		delete(c.signalEmitters, path)
+	}
+
+	if c.quitChannel != nil {
+		close(c.quitChannel)
+		c.quitChannel = nil
 	}
 
 	if c.conn != nil {
@@ -163,15 +168,12 @@ func (c *Server) shutdown() {
 	}
 }
 
-// Close the connection to a dbus server
+// Shutdown frees the emitters and closes the server's D-Bus connection.
 func (c *Server) Shutdown() {
-	if c.quitChannel != nil {
-		c.quitChannel <- struct{}{}
-		close(c.quitChannel)
-		c.quitChannel = nil
-	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
 
-	c.shutdown()
+	c.shutdownLocked()
 }
 
 func (c *Server) interfaceForMember(method string) string {
@@ -231,6 +233,9 @@ func (c *Server) ResolveService(iface, protocol int32, name, serviceType, domain
 func (c *Server) DomainBrowserNew(iface, protocol int32, domain string, btype int32, flags uint32) (DomainBrowserInterface, error) {
 	var o dbus.ObjectPath
 
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
 	err := c.object.Call(c.interfaceForMember("DomainBrowserNew"), 0, iface, protocol, domain, btype, flags).Store(&o)
 	if err != nil {
 		return nil, err
@@ -240,6 +245,8 @@ func (c *Server) DomainBrowserNew(iface, protocol int32, domain string, btype in
 	if err != nil {
 		return nil, err
 	}
+
+	c.signalEmitters[o] = r
 
 	return r, nil
 }

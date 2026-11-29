@@ -10,7 +10,7 @@ import (
 type HostNameResolver struct {
 	object       dbus.BusObject
 	foundChannel chan HostName
-	closeCh      chan struct{}
+	closer       channelCloser
 }
 
 // HostNameResolverNew returns a new HostNameResolver
@@ -19,7 +19,7 @@ func HostNameResolverNew(conn *dbus.Conn, path dbus.ObjectPath) (HostNameResolve
 
 	c.object = conn.Object("org.freedesktop.Avahi", path)
 	c.foundChannel = make(chan HostName)
-	c.closeCh = make(chan struct{})
+	c.closer = newChannelCloser()
 
 	return c, nil
 }
@@ -35,10 +35,9 @@ func (c *HostNameResolver) interfaceForMember(method string) string {
 }
 
 func (c *HostNameResolver) Free() {
-	if c.closeCh != nil {
-		close(c.closeCh)
-	}
-	c.object.Call(c.interfaceForMember("Free"), 0)
+	c.closer.free(func() {
+		close(c.foundChannel)
+	}, c.object, c.interfaceForMember("Free"))
 }
 
 func (c *HostNameResolver) GetObjectPath() dbus.ObjectPath {
@@ -55,12 +54,7 @@ func (c *HostNameResolver) DispatchSignal(signal *dbus.Signal) error {
 			return err
 		}
 
-		select {
-		case c.foundChannel <- hostName:
-		case <-c.closeCh:
-			close(c.foundChannel)
-			c.closeCh = nil
-		}
+		sendSignal(&c.closer, c.foundChannel, hostName)
 	}
 
 	return nil

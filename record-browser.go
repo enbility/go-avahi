@@ -11,7 +11,7 @@ type RecordBrowser struct {
 	object        dbus.BusObject
 	addChannel    chan Record
 	removeChannel chan Record
-	closeCh       chan struct{}
+	closer        channelCloser
 }
 
 // RecordBrowserNew creates a new mDNS record browser
@@ -21,7 +21,7 @@ func RecordBrowserNew(conn *dbus.Conn, path dbus.ObjectPath) (RecordBrowserInter
 	c.object = conn.Object("org.freedesktop.Avahi", path)
 	c.addChannel = make(chan Record)
 	c.removeChannel = make(chan Record)
-	c.closeCh = make(chan struct{})
+	c.closer = newChannelCloser()
 
 	return c, nil
 }
@@ -41,10 +41,10 @@ func (c *RecordBrowser) interfaceForMember(method string) string {
 }
 
 func (c *RecordBrowser) Free() {
-	close(c.closeCh)
-	close(c.addChannel)
-	close(c.removeChannel)
-	c.object.Call(c.interfaceForMember("Free"), 0)
+	c.closer.free(func() {
+		close(c.addChannel)
+		close(c.removeChannel)
+	}, c.object, c.interfaceForMember("Free"))
 }
 
 func (c *RecordBrowser) GetObjectPath() dbus.ObjectPath {
@@ -61,15 +61,9 @@ func (c *RecordBrowser) DispatchSignal(signal *dbus.Signal) error {
 		}
 
 		if signal.Name == c.interfaceForMember("ItemNew") {
-			select {
-			case c.addChannel <- record:
-			case <-c.closeCh:
-			}
+			sendSignal(&c.closer, c.addChannel, record)
 		} else {
-			select {
-			case c.removeChannel <- record:
-			case <-c.closeCh:
-			}
+			sendSignal(&c.closer, c.removeChannel, record)
 		}
 	}
 

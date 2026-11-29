@@ -10,7 +10,7 @@ import (
 type ServiceResolver struct {
 	object       dbus.BusObject
 	foundChannel chan Service
-	closeCh      chan struct{}
+	closer       channelCloser
 }
 
 // ServiceResolverNew returns a new mDNS service resolver
@@ -19,7 +19,7 @@ func ServiceResolverNew(conn *dbus.Conn, path dbus.ObjectPath) (ServiceResolverI
 
 	c.object = conn.Object("org.freedesktop.Avahi", path)
 	c.foundChannel = make(chan Service)
-	c.closeCh = make(chan struct{})
+	c.closer = newChannelCloser()
 
 	return c, nil
 }
@@ -35,10 +35,9 @@ func (c *ServiceResolver) interfaceForMember(method string) string {
 }
 
 func (c *ServiceResolver) Free() {
-	if c.closeCh != nil {
-		close(c.closeCh)
-	}
-	c.object.Call(c.interfaceForMember("Free"), 0)
+	c.closer.free(func() {
+		close(c.foundChannel)
+	}, c.object, c.interfaceForMember("Free"))
 }
 
 func (c *ServiceResolver) GetObjectPath() dbus.ObjectPath {
@@ -56,12 +55,7 @@ func (c *ServiceResolver) DispatchSignal(signal *dbus.Signal) error {
 			return err
 		}
 
-		select {
-		case c.foundChannel <- service:
-		case <-c.closeCh:
-			close(c.foundChannel)
-			c.closeCh = nil
-		}
+		sendSignal(&c.closer, c.foundChannel, service)
 	}
 
 	return nil

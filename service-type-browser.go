@@ -11,7 +11,7 @@ type ServiceTypeBrowser struct {
 	object        dbus.BusObject
 	addChannel    chan ServiceType
 	removeChannel chan ServiceType
-	closeCh       chan struct{}
+	closer        channelCloser
 }
 
 // ServiceTypeBrowserNew creates a new browser for mDNS service types
@@ -21,7 +21,7 @@ func ServiceTypeBrowserNew(conn *dbus.Conn, path dbus.ObjectPath) (ServiceTypeBr
 	c.object = conn.Object("org.freedesktop.Avahi", path)
 	c.addChannel = make(chan ServiceType)
 	c.removeChannel = make(chan ServiceType)
-	c.closeCh = make(chan struct{})
+	c.closer = newChannelCloser()
 
 	return c, nil
 }
@@ -41,10 +41,10 @@ func (c *ServiceTypeBrowser) interfaceForMember(method string) string {
 }
 
 func (c *ServiceTypeBrowser) Free() {
-	if c.closeCh != nil {
-		close(c.closeCh)
-	}
-	c.object.Call(c.interfaceForMember("Free"), 0)
+	c.closer.free(func() {
+		close(c.addChannel)
+		close(c.removeChannel)
+	}, c.object, c.interfaceForMember("Free"))
 }
 
 func (c *ServiceTypeBrowser) GetObjectPath() dbus.ObjectPath {
@@ -60,21 +60,9 @@ func (c *ServiceTypeBrowser) DispatchSignal(signal *dbus.Signal) error {
 		}
 
 		if signal.Name == c.interfaceForMember("ItemNew") {
-			select {
-			case c.addChannel <- serviceType:
-			case <-c.closeCh:
-				close(c.addChannel)
-				close(c.removeChannel)
-				c.closeCh = nil
-			}
+			sendSignal(&c.closer, c.addChannel, serviceType)
 		} else {
-			select {
-			case c.removeChannel <- serviceType:
-			case <-c.closeCh:
-				close(c.addChannel)
-				close(c.removeChannel)
-				c.closeCh = nil
-			}
+			sendSignal(&c.closer, c.removeChannel, serviceType)
 		}
 	}
 
